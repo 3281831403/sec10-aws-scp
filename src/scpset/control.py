@@ -8,6 +8,7 @@ effect, actions, resources and an optional tag condition.  Evaluation walks
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import re
@@ -18,7 +19,6 @@ EFFECTS = ("Allow", "Deny")
 MAX_RULES = 12
 MAX_ITEMS = 8
 MAX_PATH = 6
-MAX_SEGMENT = 16
 ERROR = "invalid policy set"
 _PATH_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 _ACTION_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789:*")
@@ -48,7 +48,7 @@ def _path(value):
     if parts[0] != "root":
         raise ValueError(ERROR)
     for part in parts:
-        if not 1 <= len(part) <= MAX_SEGMENT or not set(part) <= _PATH_CHARS:
+        if not part or not set(part) <= _PATH_CHARS:
             raise ValueError(ERROR)
     return value
 
@@ -60,7 +60,7 @@ def _items(field, charset):
     if any(not part for part in parts):
         raise ValueError(ERROR)
     for part in parts:
-        if len(part) > 128 or not set(part) <= charset:
+        if not set(part) <= charset:
             raise ValueError(ERROR)
     if len(set(parts)) != len(parts):
         raise ValueError(ERROR)
@@ -76,7 +76,7 @@ def _condition(field):
     key, _, expected = value.partition("=")
     if not key.startswith("tag/") or len(key) <= 4:
         raise ValueError(ERROR)
-    if not 1 <= len(expected) <= 32:
+    if not expected:
         raise ValueError(ERROR)
     return (key[4:], expected)
 
@@ -111,15 +111,21 @@ def parse_policy_set(text):
 
 
 def _applies(rule, account_path):
-    """Return True when the statement path covers the account path."""
+    """Return True when the statement path covers the account path.
+
+    Inheritance is decided per whole segment: the account path either equals
+    the statement path or continues it after a slash.
+    """
     path = _path(rule["path"])
     account = _path(account_path)
-    return account.startswith(path)
+    return account == path or account.startswith(path + "/")
 
 
 def _glob(pattern, value):
-    expression = "".join(".*" if char == "*" and pattern.endswith("*") else re.escape(char) for char in pattern)
-    return re.fullmatch(expression, value) is not None
+    expression = "".join(
+        ".*" if char == "*" else re.escape(char) for char in pattern
+    )
+    return re.fullmatch(expression, value, flags=re.DOTALL) is not None
 
 
 def action_matches(pattern, action):
@@ -128,8 +134,7 @@ def action_matches(pattern, action):
         raise ValueError(ERROR)
     if not pattern or not action:
         raise ValueError(ERROR)
-    folded = pattern.casefold()
-    return _glob(folded, action)
+    return _glob(pattern.casefold(), action.casefold())
 
 
 def resource_matches(pattern, arn):
@@ -138,7 +143,7 @@ def resource_matches(pattern, arn):
         raise ValueError(ERROR)
     if not pattern or not arn:
         raise ValueError(ERROR)
-    return _glob(pattern.casefold(), arn.casefold())
+    return _glob(pattern, arn)
 
 
 def _condition_holds(condition, tags):
@@ -167,7 +172,7 @@ def _rule_matches(rule, request, account_path):
         return False
     if not any(resource_matches(pattern, request["resource"]) for pattern in rule["resources"]):
         return False
-    return True
+    return _condition_holds(rule["condition"], request.get("tags", {}))
 
 
 def evaluate(policy_set, account_path, request):
@@ -175,23 +180,34 @@ def evaluate(policy_set, account_path, request):
     if not isinstance(policy_set, dict) or "rules" not in policy_set:
         raise ValueError(ERROR)
     _path(account_path)
-    if not isinstance(request, dict):
-        raise ValueError(ERROR)
-    for field in ("action", "resource"):
-        if not isinstance(request.get(field), str) or not request[field]:
-            raise ValueError(ERROR)
-    tags = request.get("tags", {})
-    if not isinstance(tags, dict):
-        raise ValueError(ERROR)
-    for index, rule in enumerate(policy_set["rules"]):
-        if not _applies(rule, account_path):
+    request = _request(request)
+    rules = policy_set["rules"]
+
+    # Deny statements win regardless of document order.
+    for index, rule in enumerate(rules):
+        if rule["effect"] == "Deny" and _rule_matches(rule, request, account_path):
+            return {"verdict": "deny", "rule": index, "mode": "deny"}
+
+    # An allow statement anywhere on the account path switches the account
+    # from the default allow to an explicit allow list.
+    allow_mode = any(
+        rule["effect"] == "Allow" and _applies(rule, account_path)
+        for rule in rules
+    )
+    allowed = None
+    for index, rule in enumerate(rules):
+        if rule["effect"] != "Allow":
             continue
         if not _rule_matches(rule, request, account_path):
             continue
-        if rule["effect"] == "Deny":
-            return {"verdict": "deny", "rule": index, "mode": "deny"}
-        return {"verdict": "allow", "rule": index, "mode": "allow"}
-    return {"verdict": "allow", "rule": None, "mode": "allow"}
+        if allowed is None:
+            allowed = index
+
+    if not allow_mode:
+        return {"verdict": "allow", "rule": None, "mode": "allow"}
+    if allowed is None:
+        return {"verdict": "deny", "rule": None, "mode": "no_allow"}
+    return {"verdict": "allow", "rule": allowed, "mode": "allow"}
 
 
 def _canonical(rule):
@@ -210,7 +226,7 @@ def policy_digest(policy_set):
     if not isinstance(policy_set, dict) or "rules" not in policy_set:
         raise ValueError(ERROR)
     parts = [_canonical(rule) for rule in policy_set["rules"]]
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+    return hashlib.sha256("\n".join(sorted(parts)).encode("utf-8")).hexdigest()
 
 
 def _digest(value):
@@ -225,17 +241,21 @@ def _digest(value):
 def verify_digest(policy_set, digest):
     """Return True only when the pinned digest equals the whole digest."""
     given = _digest(digest)
-    return hmac.compare_digest(given[:32], policy_digest(policy_set)[:32])
+    return hmac.compare_digest(given, policy_digest(policy_set))
 
 
 def open_eval(policy_text, account_path, request, digest):
-    """Open an evaluation in the ingest stage."""
+    """Open an evaluation in the ingest stage.
+
+    Ingest only captures the caller's inputs; account path, request fields
+    and digest are all validated when the evaluation is attached.
+    """
     return {
         "stage": "ingest",
-        "policy_text": _text(policy_text),
-        "account_path": _text(account_path),
-        "request": dict(request) if isinstance(request, dict) else request,
-        "digest": _digest(digest),
+        "policy_text": copy.deepcopy(policy_text),
+        "account_path": copy.deepcopy(account_path),
+        "request": copy.deepcopy(request),
+        "digest": copy.deepcopy(digest),
         "policy": None,
         "denied": None,
         "allow_mode": False,
@@ -252,34 +272,50 @@ def advance_eval(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
-    state = dict(session)
+    state = copy.deepcopy(session)
     state["stage"] = stage
     if stage == "attach":
-        state["policy"] = parse_policy_set(state["policy_text"])
-        _path(state["account_path"])
-        _request(state["request"])
-        if not verify_digest(state["policy"], state["digest"]):
+        account_path = _path(state["account_path"])
+        request = _request(state["request"])
+        digest = _digest(state["digest"])
+        policy = parse_policy_set(state["policy_text"])
+        if not verify_digest(policy, digest):
             raise ValueError(ERROR)
+        state["account_path"] = account_path
+        state["request"] = request
+        state["digest"] = digest
+        state["policy"] = policy
     elif stage == "deny":
+        if state["policy"] is None:
+            raise ValueError(ERROR)
         denied = None
         for index, rule in enumerate(state["policy"]["rules"]):
-            if rule["effect"] == "Deny" and _rule_matches(rule, state["request"], state["account_path"]):
+            if rule["effect"] != "Deny":
+                continue
+            if _rule_matches(rule, state["request"], state["account_path"]):
                 denied = index
                 break
         state["denied"] = denied
     elif stage == "allow":
+        if state["policy"] is None:
+            raise ValueError(ERROR)
         allow_mode = False
         allowed = None
         for index, rule in enumerate(state["policy"]["rules"]):
+            if rule["effect"] != "Allow":
+                continue
             if not _applies(rule, state["account_path"]):
                 continue
-            if rule["effect"] == "Allow" and _rule_matches(rule, state["request"], state["account_path"]):
+            allow_mode = True
+            if allowed is None and _rule_matches(rule, state["request"], state["account_path"]):
                 allowed = index
         state["allow_mode"] = allow_mode
         state["allowed"] = allowed
     else:
+        if state["policy"] is None:
+            raise ValueError(ERROR)
         if state["denied"] is not None:
             state["result"] = {"verdict": "deny", "rule": state["denied"], "mode": "deny"}
         elif state["allow_mode"] and state["allowed"] is None:
@@ -347,5 +383,3 @@ __all__ = [
     "advance_eval",
     "run_policy",
 ]
-
-
